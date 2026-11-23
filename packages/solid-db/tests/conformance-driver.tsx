@@ -1,5 +1,6 @@
 /**
  * Solid driver for the shared live-query conformance suite.
+ * This module is the production driver; it states no expected results.
  *
  * Each mount runs inside a `createRoot` so `unmount` disposes via the captured
  * dispose fn; the root stays alive between mount and reads so Solid's reactive
@@ -7,9 +8,7 @@
  * signal read inside the query fn (no deps array). Collection/config inputs are
  * passed as accessors, per Solid's arity-based input detection.
  *
- * All registered laws must pass; the driver has no whole-test waivers.
  */
-import { describe, expect, it } from 'vitest'
 import {
   BTreeIndex,
   BasicIndex,
@@ -21,121 +20,35 @@ import {
   eq,
   groupKeys,
   gt,
-  localOnlyCollectionOptions,
   sum,
 } from '@tanstack/db'
 import {
-  createRenderEffect,
+  createEffect,
   createRoot,
-  createStore,
   createSignal,
+  createStore,
   flush,
-  onCleanup,
 } from 'solid-js'
-import {
-  mockSyncCollectionOptions,
-  mockSyncCollectionOptionsNoInitialState,
-} from '../../db/tests/utils'
 import { useLiveQuery } from '../src/useLiveQuery'
-import { runSuite } from '../../db/tests/conformance/suite'
-import { runRowSnapshotHistories } from '../../db/tests/conformance/row-snapshot-oracle'
 import { createPublicationLog } from '../../db/tests/conformance/publication-log'
-import { expectPublishedRows } from '../../db/tests/conformance/publication-laws-oracle'
-import { makeLaggingSource } from '../../db/tests/conformance/lagging-source'
-import { makeSyncSource } from '../../db/tests/conformance/sync-source'
-import { makeErrorSource as makeSharedErrorSource } from '../../db/tests/conformance/error-source'
-import {
-  expectResultSurface,
-  selectedRowKeys,
-} from '../../db/tests/conformance/result-laws'
+import { conformanceSources } from '../../db/tests/conformance/source-handles'
+import { expectResultSurface } from '../../db/tests/conformance/result-laws'
 import { withScopeSetup } from '../../db/tests/conformance/scope-setup'
 import type { PooledLiveQueries } from '@tanstack/db'
 import type {
   ConformanceResult,
   ControllableHandle,
-  DeferredSourceHandle,
   LiveQueryDriver,
   LiveQueryHandle,
   QueryBuild,
-  SourceHandle,
 } from '../../db/tests/conformance/contract'
 
-let sourceSeq = 0
-
-function writer<T extends { id: string }>(collection: any) {
-  return (type: `insert` | `update` | `delete`, value: T) => {
-    collection.utils.begin()
-    collection.utils.write({ type, value })
-    collection.utils.commit()
-  }
-}
-
-function makeSource<T extends { id: string }>(
-  initialData: ReadonlyArray<T>,
-  collectionId?: string,
-  options?: { rowUpdateMode?: `full` },
-): SourceHandle<T> {
-  const collection = createCollection(
-    mockSyncCollectionOptions<T>({
-      id: collectionId ?? `conformance-solid-${sourceSeq++}`,
-      getKey: (r) => r.id,
-      initialData: [...initialData],
-      rowUpdateMode: options?.rowUpdateMode,
-    }),
-  )
-  const write = writer<T>(collection)
-  return {
-    collection,
-    insert: (row) => write(`insert`, row),
-    update: (row) => write(`update`, row),
-    remove: (row) => write(`delete`, row),
-  }
-}
-
-function makeDeferredSource<
-  T extends { id: string },
->(): DeferredSourceHandle<T> {
-  const collection = createCollection(
-    mockSyncCollectionOptionsNoInitialState<T>({
-      id: `conformance-solid-${sourceSeq++}`,
-      getKey: (r) => r.id,
-    }),
-  )
-  collection.startSyncImmediate()
-  const write = writer<T>(collection)
-  return {
-    collection,
-    insert: (row) => write(`insert`, row),
-    update: (row) => write(`update`, row),
-    remove: (row) => write(`delete`, row),
-    emit: (rows) => {
-      collection.utils.begin()
-      rows.forEach((value) => collection.utils.write({ type: `insert`, value }))
-      collection.utils.commit()
-    },
-    markReady: () => collection.utils.markReady(),
-  }
-}
-
-function makePrecreated(
-  build: QueryBuild,
-  opts?: { startSync?: boolean; gcTime?: number },
-) {
-  const collection = createLiveQueryCollection({
-    query: build as any,
-    startSync: opts?.startSync ?? true,
-    gcTime: opts?.gcTime,
-  })
-  return { collection }
-}
-
-function makeErrorSource(kind: `fail` | `crash`) {
-  return makeSharedErrorSource(
-    createCollection,
-    `conformance-solid-err-${sourceSeq++}`,
-    kind,
-  )
-}
+const sources = conformanceSources(
+  `conformance-solid`,
+  createCollection,
+  createLiveQueryCollection,
+)
+export const makeSource = sources.makeSource
 
 async function settle() {
   await new Promise((resolve) => setTimeout(resolve, 10))
@@ -186,7 +99,10 @@ export function makeHandle(
   }
 }
 
-export function inRoot(fn: () => any): { getResult: () => any; dispose: () => void } {
+export function inRoot(fn: () => any): {
+  getResult: () => any
+  dispose: () => void
+} {
   let result: any
   let dispose!: () => void
   withScopeSetup(
@@ -231,25 +147,32 @@ function mountDisabled() {
 function mountControllable<P>(
   build: (q: any, param: P) => any,
   initial: P,
-  opts?: { pool?: PooledLiveQueries },
+  opts?: { pool?: PooledLiveQueries; gcTime?: number },
 ): ControllableHandle<P> {
-  const [param, setParam] = createSignal<P>(initial)
+  // A parameter is data. Solid 2 reads a function value as the writable
+  // derived form, so the signal holds `unknown` and narrows at its reads.
+  const [param, setParam] = createSignal<unknown>(initial)
   const published = createPublicationLog()
   const { getResult, dispose } = inRoot(() => {
     const query =
-      opts?.pool !== undefined
+      opts !== undefined && Object.keys(opts).length > 0
         ? // Reading param() in the config accessor makes Solid recompute on change.
           useLiveQuery(() => {
-            const value = param()
-            return { query: (q: any) => build(q, value), pool: opts.pool }
+            const value = param() as P
+            return { ...opts, query: (q: any) => build(q, value) }
           })
         : // Reading param() inside the query fn makes Solid recompute on change.
-          useLiveQuery((q: any) => build(q, param()))
-    // Solid renders the value each render effect reads.
-    createRenderEffect(
-      () => [query(), query.state] as const,
-      ([rows, state]) => published.record(rows, state),
-    )
+          useLiveQuery((q: any) => build(q, param() as P))
+    // Each read the binding publishes is recorded. The copy reads the rows
+    // and the keyed map's values, so it belongs to the tracked phase; Solid 2
+    // runs the effect in the turn the change landed in, and the driver flushes
+    // and records at its cut as well. A rejected input throws from the read:
+    // that publishes no rows and must not escape as an uncaught error, which
+    // Solid 2 answers by halting the reactive system.
+    createEffect(() => published.record(query(), query.state), {
+      effect: () => {},
+      error: () => {},
+    })
     return query
   })
   const handle = makeHandle(getResult, dispose)
@@ -258,11 +181,13 @@ function mountControllable<P>(
     publications: published.values,
     statePublications: published.stateValues,
     async setParam(next: P, observe?: () => void) {
-      setParam(next)
+      setParam(() => next)
       // Solid 2 propagates on flush: apply the change now so the first paint
       // after it has run the framework's reactive work, but no later task.
       flush()
       observe?.()
+      // The first paint after the change: the framework ran its reactive
+      // work, but no later task has run.
       published.record(getResult()(), getResult().state)
       await settle()
     },
@@ -277,22 +202,9 @@ export const solidDriver: LiveQueryDriver = {
   disabledRepresentation: `empty-reactive`,
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
-  makeSource,
-  wrapSnapshotValue: <T extends object>(value: T) => createStore(value)[0],
-  makeDeferredSource,
-  makeLaggingSource: <T extends { id: string }>() =>
-    makeLaggingSource<T>(
-      createCollection,
-      `conformance-solid-lagging-${sourceSeq++}`,
-    ),
-  makeSyncSource: <T extends { id: string }>(data: ReadonlyArray<T>) =>
-    makeSyncSource<T>(
-      createCollection,
-      `conformance-solid-health-${sourceSeq++}`,
-      data,
-    ),
-  makePrecreated,
-  makeErrorSource,
+  ...sources,
+  wrapSnapshotValue: <T extends object>(value: T) =>
+    createStore(value as Record<PropertyKey, unknown>)[0] as T,
   mount,
   mountControllable,
   mountCollection,
@@ -306,4 +218,3 @@ export const solidDriver: LiveQueryDriver = {
   limits: [],
   features: { serverSnapshot: false, suspense: true, pooledEqFilters: true },
 }
-
