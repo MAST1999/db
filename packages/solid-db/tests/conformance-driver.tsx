@@ -196,7 +196,9 @@ function mountControllable<P>(
 
 export const solidDriver: LiveQueryDriver = {
   name: `solid`,
-  parameterObservationCut: `synchronous reactive propagation`,
+  // Solid 2 propagates on a flush: the driver flushes, then records, and no
+  // later task has run.
+  parameterObservationCut: `flush before a later task`,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
   disabledRepresentation: `empty-reactive`,
